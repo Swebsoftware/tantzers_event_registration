@@ -12,6 +12,7 @@
     var MODULES = {
         families: {
             entity: "Families",
+            fields: "id, Name, Email, Primary_Phone, Family_Status",
             statusField: "Family_Status",
             statusLabel: "Family Status",
             statuses: [
@@ -26,6 +27,7 @@
         },
         patients: {
             entity: "Patientt",
+            fields: "id, Name, Date_of_Birth, Age, Family, Status",
             statusField: "Status",
             statusLabel: "Status",
             statuses: [
@@ -41,6 +43,7 @@
         },
         volunteers: {
             entity: "Volunteers",
+            fields: "id, Name, Volunteer_Status",
             statusField: "Volunteer_Status",
             statusLabel: "Volunteer Status",
             statuses: [
@@ -65,7 +68,6 @@
             volunteers: ""
         },
         records: [],
-        totalFiltered: 0,
         moreRecords: false,
         loading: false,
         saving: false,
@@ -74,13 +76,11 @@
         started: false,
         requestNumber: 0,
         selected: new Map(),
-        allRecords: {
-            families: null,
-            patients: null,
-            volunteers: null
-        },
+        views: new Map(),
+        activeView: null,
+        fallbackDirectories: new Map(),
         registrationIds: new Map(),
-        eventContextLoaded: false
+        eventContext: null
     };
 
     var elements = {};
@@ -144,7 +144,7 @@
             }
             state.statusFilters[state.activeTab] = String(elements.statusFilter.value || "");
             state.page = 1;
-            applyLocalFilters();
+            loadPage();
         });
 
         elements.selectPageButton.addEventListener("click", selectCurrentPage);
@@ -236,14 +236,13 @@
         state.page = 1;
         state.search = "";
         state.records = [];
-        state.totalFiltered = 0;
         state.moreRecords = false;
         state.selected.clear();
-        state.allRecords.families = null;
-        state.allRecords.patients = null;
-        state.allRecords.volunteers = null;
-        state.registrationIds.clear();
-        state.eventContextLoaded = false;
+        state.views.clear();
+        state.activeView = null;
+        state.fallbackDirectories = new Map();
+        state.registrationIds = new Map();
+        state.eventContext = null;
         state.statusFilters.families = "";
         state.statusFilters.patients = "";
         state.statusFilters.volunteers = "";
@@ -283,6 +282,12 @@
     }
 
     function extractRecords(response) {
+        var body = response && response.data && !Array.isArray(response.data)
+            ? response.data
+            : response;
+        if (body && body.code && body.code !== "NO_CONTENT" && body.code !== "SUCCESS") {
+            throw new Error(body.message || body.code);
+        }
         if (Array.isArray(response)) {
             return response;
         }
@@ -295,7 +300,10 @@
         return [];
     }
 
-    function responseHasMore(response, records) {
+    function responseHasMore(response, records, pageSize) {
+        if (!records.length) {
+            return false;
+        }
         if (response && response.info && response.info.more_records !== undefined) {
             return response.info.more_records === true;
         }
@@ -307,109 +315,92 @@
         ) {
             return response.data.info.more_records === true;
         }
-        return records.length === API_PAGE_SIZE;
+        return records.length === pageSize;
     }
 
-    async function loadEventContext() {
-        if (state.eventContextLoaded) {
-            return;
+    function loadEventContext(eventId) {
+        if (state.eventContext) {
+            return state.eventContext;
         }
-
-        var eventResponse = await withTimeout(
-            ZOHO.CRM.API.getRecord({
-                Entity: EVENT_MODULE,
-                RecordID: state.eventId
-            }),
-            REQUEST_TIMEOUT_MS,
-            "Zoho took too long while loading the Event."
-        );
-
-        var eventRecords = extractRecords(eventResponse);
-        if (!eventRecords.length) {
-            throw new Error("Event record was not found.");
-        }
-
-        state.eventName = String(eventRecords[0].Name || "Event");
-        await loadRegistrationsForEvent();
-        state.eventContextLoaded = true;
+        var pending = Promise.all([
+            withTimeout(
+                ZOHO.CRM.API.getRecord({ Entity: EVENT_MODULE, RecordID: eventId }),
+                REQUEST_TIMEOUT_MS,
+                "Zoho took too long while loading the Event."
+            ),
+            loadRegistrationsForEvent(eventId)
+        ]).then(function (results) {
+            var eventRecord = extractRecords(results[0])[0];
+            if (!eventRecord) {
+                throw new Error("Event record was not found.");
+            }
+            return { name: String(eventRecord.Name || "Event"), registrationIds: results[1] };
+        });
+        state.eventContext = pending;
+        pending.catch(function () {
+            if (state.eventContext === pending) {
+                state.eventContext = null;
+            }
+        });
+        return pending;
     }
 
-    async function loadRegistrationsForEvent() {
-        var registrations = [];
-        var page = 1;
-        var criteria = "(Event:equals:" + state.eventId + ")";
+    async function readRegistrationPages(fetchPage) {
+        var records = [];
+        var firstIds = new Set();
+        for (var page = 1; page <= MAX_API_PAGES; page += 1) {
+            var response = await withTimeout(fetchPage(String(page)), REQUEST_TIMEOUT_MS,
+                "Zoho took too long while loading existing registrations.");
+            var batch = extractRecords(response);
+            if (batch.length) {
+                if (!batch[0].id || firstIds.has(batch[0].id)) {
+                    throw new Error("Zoho returned an incomplete registration list.");
+                }
+                firstIds.add(batch[0].id);
+                records = records.concat(batch);
+            }
+            if (!responseHasMore(response, batch, API_PAGE_SIZE)) {
+                return records;
+            }
+        }
+        throw new Error("Unable to verify all existing registrations.");
+    }
 
+    async function loadRegistrationsForEvent(eventId) {
+        var registrations;
         try {
-            while (page <= MAX_API_PAGES) {
-                var response = await withTimeout(
-                    ZOHO.CRM.API.searchRecord(
-                        {
-                            Entity: REGISTRATION_MODULE,
-                            Type: "criteria",
-                            Query: criteria
-                        },
-                        String(page),
-                        String(API_PAGE_SIZE)
-                    ),
-                    REQUEST_TIMEOUT_MS,
-                    "Zoho took too long while loading existing registrations."
-                );
-
-                var pageRecords = extractRecords(response);
-                registrations = registrations.concat(pageRecords);
-
-                if (!responseHasMore(response, pageRecords)) {
-                    break;
-                }
-                page += 1;
-            }
-        } catch (searchError) {
-            registrations = [];
-            page = 1;
-
-            while (page <= MAX_API_PAGES) {
-                var fallbackResponse = await withTimeout(
-                    ZOHO.CRM.API.getAllRecords({
-                        Entity: REGISTRATION_MODULE,
-                        page: String(page),
-                        per_page: String(API_PAGE_SIZE)
-                    }),
-                    REQUEST_TIMEOUT_MS,
-                    "Zoho took too long while loading existing registrations."
-                );
-
-                var fallbackRecords = extractRecords(fallbackResponse);
-                fallbackRecords.forEach(function (registration) {
-                    var eventLookup = registration.Event;
-                    if (
-                        eventLookup &&
-                        String(eventLookup.id || "") === String(state.eventId)
-                    ) {
-                        registrations.push(registration);
-                    }
+            registrations = await readRegistrationPages(function (page) {
+                return ZOHO.CRM.API.searchRecord({
+                    Entity: REGISTRATION_MODULE,
+                    Type: "criteria",
+                    Query: "(Event:equals:" + eventId + ")",
+                    page: page,
+                    per_page: String(API_PAGE_SIZE)
                 });
-
-                if (!responseHasMore(fallbackResponse, fallbackRecords)) {
-                    break;
-                }
-                page += 1;
-            }
+            });
+        } catch (searchError) {
+            registrations = await readRegistrationPages(function (page) {
+                return ZOHO.CRM.API.getRelatedRecords({
+                    Entity: EVENT_MODULE, RecordID: eventId, RelatedList: "Event_Registration",
+                    page: page, per_page: String(API_PAGE_SIZE)
+                });
+            });
         }
 
-        state.registrationIds.clear();
+        var registrationIds = new Map();
 
         registrations.forEach(function (registration) {
             var registrationId = String(registration.id || "");
 
             if (registration.Patient && registration.Patient.id) {
-                state.registrationIds.set(
+                registrationIds.set(
                     selectionKey("patients", registration.Patient.id),
                     registrationId
                 );
             }
 
             if (registration.Volunteer && registration.Volunteer.id) {
-                state.registrationIds.set(
+                registrationIds.set(
                     selectionKey("volunteers", registration.Volunteer.id),
                     registrationId
                 );
@@ -421,41 +412,127 @@
                 !registration.Patient &&
                 !registration.Volunteer
             ) {
-                state.registrationIds.set(
+                registrationIds.set(
                     selectionKey("families", registration.Family.id),
                     registrationId
                 );
             }
         });
+        return registrationIds;
     }
 
-    async function fetchAllModuleRecords(tabName) {
-        var config = MODULES[tabName];
-        var all = [];
-        var page = 1;
+    function cachedRequest(cache, key, fetchValue) {
+        if (!cache.has(key)) {
+            cache.set(key, Promise.resolve().then(fetchValue).catch(function (error) {
+                cache.delete(key);
+                throw error;
+            }));
+        }
+        return cache.get(key);
+    }
 
-        while (page <= MAX_API_PAGES) {
-            var response = await withTimeout(
-                ZOHO.CRM.API.getAllRecords({
-                    Entity: config.entity,
-                    page: String(page),
-                    per_page: String(API_PAGE_SIZE)
-                }),
-                REQUEST_TIMEOUT_MS,
-                "Zoho took too long while loading " + tabLabel(tabName).toLowerCase() + "."
-            );
-
-            var pageRecords = extractRecords(response);
-            all = all.concat(pageRecords);
-
-            if (!responseHasMore(response, pageRecords)) {
-                break;
+    function getDirectoryView(tabName) {
+        var search = state.search;
+        var status = selectedStatusOption(tabName);
+        var key = JSON.stringify([tabName, search, state.statusFilters[tabName]]);
+        if (!state.views.has(key)) {
+            var config = MODULES[tabName];
+            var from = null;
+            // Names with quotes or query wildcards use the literal substring filter below.
+            if (typeof ZOHO.CRM.API.coql === "function" && /^[\p{L}\p{M}\p{N} .-]*$/u.test(search)) {
+                var conditions = [];
+                if (search) {
+                    conditions.push("(Name like '%" + search + "%')");
+                }
+                if (status) {
+                    var values = status.values.map(function (value) { return "'" + value + "'"; });
+                    conditions.push("(" + config.statusField + " in (" + values.join(",") + "))");
+                }
+                from = " from " + config.entity + " where " +
+                    (conditions.length ? conditions.join(" and ") : "id is not null");
             }
-            page += 1;
+            state.views.set(key, {
+                tabName: tabName, search: search.toLowerCase(), status: status, from: from,
+                pages: new Map(), total: null, countRequested: false
+            });
+        }
+        return state.views.get(key);
+    }
+
+    function queryDirectory(sql) {
+        return withTimeout(
+            ZOHO.CRM.API.coql({ select_query: sql }), REQUEST_TIMEOUT_MS,
+            "Zoho took too long while loading the attendee list."
+        );
+    }
+
+    async function getModulePage(tabName, page, size) {
+        var response = await withTimeout(
+            ZOHO.CRM.API.getAllRecords({
+                Entity: MODULES[tabName].entity, page: String(page), per_page: String(size)
+            }),
+            REQUEST_TIMEOUT_MS, "Zoho took too long while loading " + tabLabel(tabName) + "."
+        );
+        var records = extractRecords(response);
+        return { records: records, more: responseHasMore(response, records, size) };
+    }
+
+    async function loadDirectoryPage(view, page, directories) {
+        var tab = view.tabName;
+        var config = MODULES[tab];
+        var offset = (page - 1) * PAGE_SIZE;
+        if (view.from) {
+            try {
+                var response = await queryDirectory("select " + config.fields + view.from +
+                    " order by id desc limit " + offset + ", " + PAGE_SIZE);
+                var records = extractRecords(response);
+                return { records: records, more: responseHasMore(response, records, PAGE_SIZE) };
+            } catch (error) {
+                // Some CRM profiles can list records but cannot use the query API.
+                view.from = null;
+            }
+        }
+        if (!view.search && !view.status) {
+            return getModulePage(tab, page, PAGE_SIZE);
         }
 
-        return all.map(function (record) {
-            return normalizeRecord(tabName, record);
+        var directory = await cachedRequest(directories, tab, async function () {
+            var all = [];
+            for (var number = 1; number <= MAX_API_PAGES; number += 1) {
+                var result = await getModulePage(tab, number, API_PAGE_SIZE);
+                all = all.concat(result.records);
+                if (!result.more) {
+                    return all;
+                }
+            }
+            throw new Error("Unable to search the complete " + tabLabel(tab) + " list.");
+        });
+        var matches = directory.filter(function (record) {
+            var name = String(record.Name || "").toLowerCase();
+            var status = String(record[config.statusField] || "").trim().toLowerCase();
+            return name.indexOf(view.search) !== -1 && (!view.status || view.status.values.some(
+                function (value) { return value.toLowerCase() === status; }
+            ));
+        });
+        view.total = matches.length;
+        return { records: matches.slice(offset, offset + PAGE_SIZE), more: offset + PAGE_SIZE < matches.length };
+    }
+
+    function loadDirectoryCount(view) {
+        if (!view.from || view.total !== null || view.countRequested) {
+            return;
+        }
+        view.countRequested = true;
+        queryDirectory("select COUNT(id)" + view.from).then(function (response) {
+            var row = extractRecords(response)[0];
+            if (row && row["COUNT(id)"] != null) {
+                view.total = Number(row["COUNT(id)"]);
+                if (state.activeView === view) {
+                    updateControls();
+                }
+            }
+        }).catch(function () {
+            // A total is optional. The page response controls Next and Previous.
         });
     }
 
@@ -490,13 +567,6 @@
         return normalized;
     }
 
-    async function ensureActiveTabLoaded() {
-        if (state.allRecords[state.activeTab] !== null) {
-            return;
-        }
-        state.allRecords[state.activeTab] = await fetchAllModuleRecords(state.activeTab);
-    }
-
     async function loadPage(preserveNotice) {
         if (!state.eventId || state.saving || state.removing) {
             return;
@@ -504,6 +574,11 @@
 
         var requestNumber = state.requestNumber + 1;
         state.requestNumber = requestNumber;
+        var tab = state.activeTab;
+        var page = state.page;
+        var view = getDirectoryView(tab);
+        var directories = state.fallbackDirectories;
+        state.activeView = view;
         state.loading = true;
         state.records = [];
         state.moreRecords = false;
@@ -515,15 +590,26 @@
         render();
 
         try {
-            await loadEventContext();
-            await ensureActiveTabLoaded();
-
+            var results = await Promise.all([
+                loadEventContext(state.eventId),
+                cachedRequest(view.pages, page, function () {
+                    return loadDirectoryPage(view, page, directories);
+                })
+            ]);
             if (requestNumber !== state.requestNumber) {
                 return;
             }
-
+            state.eventName = results[0].name;
+            state.registrationIds = results[0].registrationIds;
+            var directoryPage = results[1];
+            state.records = directoryPage.records.map(function (row) { return normalizeRecord(tab, row); });
+            state.moreRecords = directoryPage.more;
+            if (!directoryPage.more) {
+                view.total = (page - 1) * PAGE_SIZE + state.records.length;
+            }
             state.loading = false;
-            applyLocalFilters();
+            render();
+            loadDirectoryCount(view);
         } catch (error) {
             if (requestNumber !== state.requestNumber) {
                 return;
@@ -532,7 +618,6 @@
             console.error("Event Registration sandbox load error:", error);
             state.loading = false;
             state.records = [];
-            state.totalFiltered = 0;
             state.moreRecords = false;
             render(errorMessage(error));
         }
@@ -551,47 +636,6 @@
             }
         }
         return null;
-    }
-
-    function matchesSelectedStatus(record) {
-        var option = selectedStatusOption(state.activeTab);
-        if (!option) {
-            return true;
-        }
-
-        var current = String(record.moduleStatus || "").trim().toLowerCase();
-        return option.values.some(function (value) {
-            return String(value).trim().toLowerCase() === current;
-        });
-    }
-
-    function applyLocalFilters() {
-        var source = state.allRecords[state.activeTab] || [];
-        var searchLower = String(state.search || "").trim().toLowerCase();
-
-        var filtered = source.filter(function (record) {
-            if (!matchesSelectedStatus(record)) {
-                return false;
-            }
-
-            if (!searchLower) {
-                return true;
-            }
-
-            return String(record.Name || "").toLowerCase().indexOf(searchLower) !== -1;
-        });
-
-        state.totalFiltered = filtered.length;
-
-        var maxPage = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-        if (state.page > maxPage) {
-            state.page = maxPage;
-        }
-
-        var start = (state.page - 1) * PAGE_SIZE;
-        state.records = filtered.slice(start, start + PAGE_SIZE);
-        state.moreRecords = start + PAGE_SIZE < filtered.length;
-        render();
     }
 
     function errorMessage(error) {
@@ -618,16 +662,11 @@
         state.page = 1;
         state.search = "";
         state.records = [];
-        state.totalFiltered = 0;
         state.moreRecords = false;
         elements.searchInput.value = "";
         populateStatusFilter();
 
-        if (state.allRecords[tabName] === null) {
-            loadPage();
-        } else {
-            applyLocalFilters();
-        }
+        loadPage();
     }
 
     function populateStatusFilter() {
@@ -660,7 +699,7 @@
 
         state.search = String(elements.searchInput.value || "").trim();
         state.page = 1;
-        applyLocalFilters();
+        loadPage();
     }
 
     function clearSearch() {
@@ -677,7 +716,7 @@
 
         state.search = "";
         state.page = 1;
-        applyLocalFilters();
+        loadPage();
     }
 
     function previousPage() {
@@ -685,7 +724,7 @@
             return;
         }
         state.page -= 1;
-        applyLocalFilters();
+        loadPage();
     }
 
     function nextPage() {
@@ -693,7 +732,7 @@
             return;
         }
         state.page += 1;
-        applyLocalFilters();
+        loadPage();
     }
 
     function selectionKey(kind, recordId) {
@@ -1033,10 +1072,10 @@
             return !record.alreadyRegistered;
         }).length;
 
+        var total = state.activeView && state.activeView.total;
         elements.resultSummary.textContent = state.loading
             ? "Loading page " + state.page + "…"
-            : state.totalFiltered +
-              " matching record(s) • " +
+            : (total != null ? total + " matching record(s) • " : "") +
               state.records.length +
               " shown on page " +
               state.page;
@@ -1120,14 +1159,6 @@
         } else {
             state.registrationIds.delete(key);
         }
-
-        var records = state.allRecords[kind] || [];
-        records.forEach(function (record) {
-            if (String(record.id) === String(recordId)) {
-                record.registrationId = registered ? String(registrationId) : "";
-                record.alreadyRegistered = registered;
-            }
-        });
     }
 
     async function removeRegistration(record) {
@@ -1192,7 +1223,7 @@
 
         state.removing = false;
         state.removingRegistrationId = "";
-        applyLocalFilters();
+        loadPage(true);
     }
 
     async function saveRegistrations() {
@@ -1265,10 +1296,6 @@
                 });
             }
 
-            successfulKeys.forEach(function (key) {
-                state.selected.delete(key);
-            });
-
             if (failures.length > 0) {
                 console.error(
                     "Event Registration sandbox save failures:",
@@ -1295,8 +1322,11 @@
             );
         }
 
+        successfulKeys.forEach(function (key) {
+            state.selected.delete(key);
+        });
         state.saving = false;
-        applyLocalFilters();
+        loadPage(true);
     }
 
     function showNotice(message, type) {
@@ -1312,7 +1342,6 @@
         state.started = false;
         state.loading = false;
         state.records = [];
-        state.totalFiltered = 0;
         state.moreRecords = false;
         render(message);
     }
