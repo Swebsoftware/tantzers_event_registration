@@ -67,6 +67,8 @@ const note = message => { el('status').textContent = message; };
 let requestsMode = false, requests = [], fields;
 const chosenRequests = new Set();
 const requestModule = 'Visit_Requests';
+// Request statuses that still need scheduling ('Requested' is the old name of 'New').
+const OPEN_REQUEST_STATUSES = ['New', 'Reviewed', 'Waiting for Scheduling', 'Requested'];
 function render() {
   if (requestsMode) return renderRequests();
   const query = el('search').value.trim().toLowerCase();
@@ -153,7 +155,21 @@ async function openVisit(data) {
     render();
   } catch(e) { note(e.message || 'Could not load patients. Reopen the widget to retry.'); }
 }
+// Duplicate guard: API inserts skip CRM validation rules, so ask Zoho right before each insert
+// whether this patient is already on this visit (COQL reads are not delayed like search).
+async function alreadyOnVisit(patientId) {
+  let response;
+  try {
+    response = await api.coql({select_query:'select id from ' + junction + ' where Patient = ' + patientId +
+      ' and ' + visitField + ' = ' + visitId + ' limit 1'});
+  } catch(error) {
+    if (error?.status===204 || error?.code==='NO_CONTENT') return false;
+    throw Error('Could not check whether this patient is already on the visit. Nothing was added.');
+  }
+  return records(response).length > 0;
+}
 async function addPatient(patient) {
+  if (await alreadyOnVisit(patient.id)) { linked.add(patient.id); return false; }
   const data = {Name:patient.Name,Patient:{id:patient.id},[visitField]:{id:visitId}};
   if (patient.Family?.id) {
     const family = records(await api.getRecord({Entity:'Families',RecordID:patient.Family.id}))[0];
@@ -165,17 +181,18 @@ async function addPatient(patient) {
   const result = (await api.insertRecord({Entity:junction,APIData:data,Trigger:['workflow']})).data?.[0];
   if(result?.code!=='SUCCESS') throw Error(result?.message || 'Zoho could not confirm creation.');
   linked.add(patient.id);
+  return true;
 }
 async function save() {
   if (busy) return;
-  busy=true; render(); let count=0;
+  busy=true; render(); let count=0, skipped=0;
   try {
     await refreshLinks();
     for (const patient of patients.filter(p=>selected.has(p.id))) {
-      await addPatient(patient);
-      selected.delete(patient.id); count++;
+      if (await addPatient(patient)) count++; else skipped++;
+      selected.delete(patient.id);
     }
-    note(count+' added to this visit.');
+    note(count+' added to this visit.' + (skipped ? ' ' + skipped + ' already on it, so not added again.' : ''));
   } catch(e) { note(count+' added. '+(e.message || 'Zoho could not complete the remaining records.')); }
   finally { busy=false; render(); }
 }
@@ -203,7 +220,7 @@ function renderRequests() {
       controls();
     };
     row.insertCell().append(check);
-    for (const value of [patient?.name, request.Name, requestBlock(request) || 'Requested']) row.insertCell().textContent = value || '—';
+    for (const value of [patient?.name, request.Name, requestBlock(request) || request[fields.status]]) row.insertCell().textContent = value || '—';
   }
   el('result-count').textContent = matches.length ? matches.length + ' pending request' + (matches.length === 1 ? '' : 's') : 'No matching visit requests.';
   el('more').hidden = matches.length <= limit;
@@ -240,8 +257,8 @@ async function switchTab(toRequests) {
       }
       const rows = await pages(page => api.coql({select_query:
         'select id, Name, ' + fields.patient + ', ' + fields.patient + '.Name, ' + fields.visit + ', ' + fields.status +
-        ' from ' + requestModule + " where " + fields.status + " = 'Requested' order by id asc limit " + ((page-1)*200) + ', 200'}));
-      requests = rows.filter(r => r[fields.status] === 'Requested').map(r => ({
+        ' from ' + requestModule + ' where ' + fields.status + ' in (' + OPEN_REQUEST_STATUSES.map(v => "'" + v + "'").join(', ') + ') order by id asc limit ' + ((page-1)*200) + ', 200'}));
+      requests = rows.filter(r => OPEN_REQUEST_STATUSES.includes(r[fields.status])).map(r => ({
         ...r, [fields.patient]: r[fields.patient] && {...r[fields.patient], name:r[fields.patient + '.Name'] || r[fields.patient].name}
       }));
       const eligible = new Set(requests.filter(r => !requestBlock(r)).map(r => r.id));
@@ -267,7 +284,7 @@ async function scheduleRequests() {
       const shown = requests.find(r => r.id === id);
       try {
         const request = records(await api.getRecord({Entity:requestModule,RecordID:id}))[0];
-        if (!request || request[fields.status] !== 'Requested' || requestBlock(request) ||
+        if (!request || !OPEN_REQUEST_STATUSES.includes(request[fields.status]) || requestBlock(request) ||
             request[fields.patient].id !== shown[fields.patient].id) {
           chosenRequests.delete(id);
           requests = requests.filter(r => r.id !== id);
