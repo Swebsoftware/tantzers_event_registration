@@ -30,19 +30,8 @@
         },
         patients: {
             entity: "Patientt",
-            fields: "id, Name, Date_of_Birth, Age, Family, Status",
-            statusField: "Status",
-            statusLabel: "Status",
-            statuses: [
-                { label: "New", values: ["New"] },
-                { label: "Review", values: ["Review"] },
-                { label: "Accepted", values: ["Active", "Accepted"] },
-                { label: "Provisional Acceptance", values: ["Provisional Acceptance"] },
-                { label: "Pending", values: ["Pending"] },
-                { label: "On Hold", values: ["On Hold"] },
-                { label: "Rejected", values: ["Not Approved", "Rejected"] },
-                { label: "Inactive", values: ["Inactive"] }
-            ]
+            fields: "id, Name, Date_of_Birth, Age, Family, Family.Family_Status",
+            statusField: "Family.Family_Status"
         },
         volunteers: {
             entity: "Volunteers",
@@ -77,7 +66,7 @@
         removing: false,
         removingRegistrationId: "",
         started: false,
-        familyStatusesLoading: false,
+        statusRequests: new Set(),
         requestNumber: 0,
         selected: new Map(),
         views: new Map(),
@@ -252,20 +241,25 @@
         state.statusFilters.volunteers = "";
         elements.searchInput.value = "";
         populateStatusFilter();
-        refreshFamilyStatuses(eventId);
+        state.statusRequests = new Set();
+        refreshStatuses(MODULES.families, state.statusRequests);
+        refreshStatuses(MODULES.volunteers, state.statusRequests);
         clearNotice();
         loadPage();
     }
 
-    async function refreshFamilyStatuses(eventId) {
-        var config = MODULES.families;
-        state.familyStatusesLoading = true;
+    function statusSource(tab) {
+        return tab === "patients" ? MODULES.families : MODULES[tab];
+    }
+
+    async function refreshStatuses(config, pending) {
+        pending.add(config);
         try {
             var response = await withTimeout(
                 ZOHO.CRM.META.getFields({ Entity: config.entity }), 5000,
-                "Family status lookup timed out."
+                config.statusLabel + " lookup timed out."
             );
-            if (state.eventId !== eventId) {
+            if (state.statusRequests !== pending) {
                 return;
             }
             var body = response.data || response;
@@ -288,9 +282,9 @@
         } catch (error) {
             // Keep the last known options available when metadata is unavailable.
         } finally {
-            if (state.eventId === eventId) {
-                state.familyStatusesLoading = false;
-                if (state.activeTab === "families") {
+            pending.delete(config);
+            if (state.statusRequests === pending) {
+                if (statusSource(state.activeTab) === config) {
                     populateStatusFilter();
                     updateControls();
                     if (!state.loading && state.records.length) {
@@ -528,26 +522,8 @@
         return { records: records, more: responseHasMore(response, records, size) };
     }
 
-    async function loadDirectoryPage(view, page, directories) {
-        var tab = view.tabName;
-        var config = MODULES[tab];
-        var offset = (page - 1) * PAGE_SIZE;
-        if (view.from) {
-            try {
-                var response = await queryDirectory("select " + config.fields + view.from +
-                    " order by id desc limit " + offset + ", " + PAGE_SIZE);
-                var records = extractRecords(response);
-                return { records: records, more: responseHasMore(response, records, PAGE_SIZE) };
-            } catch (error) {
-                // Some CRM profiles can list records but cannot use the query API.
-                view.from = null;
-            }
-        }
-        if (!view.search && !view.status) {
-            return getModulePage(tab, page, PAGE_SIZE);
-        }
-
-        var directory = await cachedRequest(directories, tab, async function () {
+    function getFallbackDirectory(tab, directories) {
+        return cachedRequest(directories, tab, async function () {
             var all = [];
             for (var number = 1; number <= MAX_API_PAGES; number += 1) {
                 var result = await getModulePage(tab, number, API_PAGE_SIZE);
@@ -558,6 +534,70 @@
             }
             throw new Error("Unable to search the complete " + tabLabel(tab) + " list.");
         });
+    }
+
+    // Without COQL, getAllRecords only supplies the family lookup. Join by ID
+    // once per directory instead of fetching a separate record for every patient.
+    async function attachFamilyStatuses(records, directories, required) {
+        if (!records.length) {
+            return;
+        }
+        var byId;
+        try {
+            byId = await cachedRequest(directories, "familyStatuses", async function () {
+                var families = await getFallbackDirectory("families", directories);
+                return new Map(families.map(function (family) {
+                    return [String(family.id), family.Family_Status];
+                }));
+            });
+        } catch (error) {
+            if (required) {
+                throw new Error("Unable to load linked family statuses. Please retry the filter.");
+            }
+            return; // Keep unfiltered patients accessible if family access is restricted.
+        }
+        records.forEach(function (record) {
+            var familyId = record.Family && record.Family.id;
+            record[MODULES.patients.statusField] = familyId ? byId.get(String(familyId)) : null;
+        });
+    }
+
+    async function loadDirectoryPage(view, page, directories) {
+        var tab = view.tabName;
+        var config = MODULES[tab];
+        var offset = (page - 1) * PAGE_SIZE;
+        if (view.from) {
+            try {
+                var response = await queryDirectory("select " + config.fields + view.from +
+                    " order by id desc limit " + offset + ", " + PAGE_SIZE);
+                var records = extractRecords(response);
+                // Zoho sometimes omits the joined value when the same field is in WHERE.
+                // These results already matched the selected family status on the server.
+                if (tab === "patients" && view.status) {
+                    records.forEach(function (record) {
+                        if (record.Family && !record[config.statusField]) {
+                            record[config.statusField] = view.status.label;
+                        }
+                    });
+                }
+                return { records: records, more: responseHasMore(response, records, PAGE_SIZE) };
+            } catch (error) {
+                // Some CRM profiles can list records but cannot use the query API.
+                view.from = null;
+            }
+        }
+        if (!view.search && !view.status) {
+            var result = await getModulePage(tab, page, PAGE_SIZE);
+            if (tab === "patients") {
+                await attachFamilyStatuses(result.records, directories, false);
+            }
+            return result;
+        }
+
+        var directory = await getFallbackDirectory(tab, directories);
+        if (tab === "patients") {
+            await attachFamilyStatuses(directory, directories, !!view.status);
+        }
         var matches = directory.filter(function (record) {
             var name = String(record.Name || "").toLowerCase();
             var status = String(record[config.statusField] || "").trim().toLowerCase();
@@ -680,7 +720,7 @@
             return null;
         }
 
-        var options = MODULES[tabName].statuses;
+        var options = statusSource(tabName).statuses;
         for (var index = 0; index < options.length; index += 1) {
             if (options[index].label === selected) {
                 return options[index];
@@ -725,7 +765,7 @@
             return;
         }
 
-        var config = MODULES[state.activeTab];
+        var config = statusSource(state.activeTab);
         elements.statusFilter.textContent = "";
 
         var allOption = document.createElement("option");
@@ -876,7 +916,6 @@
                 cell.classList.add("family-column");
             } else if (
                 label === "Family Status" ||
-                label === "Status" ||
                 label === "Volunteer Status"
             ) {
                 cell.classList.add("module-status-column");
@@ -965,10 +1004,6 @@
             createCell(row, record.Name, "name-column");
             createCell(row, record.Email || "", "email-column");
             createCell(row, record.Primary_Phone || "", "phone-column");
-            var familyStatus = MODULES.families.statuses.find(function (option) {
-                return option.values.indexOf(record.moduleStatus) !== -1;
-            });
-            createCell(row, familyStatus ? familyStatus.label : record.moduleStatus || "—", "module-status-column");
         } else if (state.activeTab === "patients") {
             createCell(row, record.Name, "name-column");
             createCell(row, record.Date_of_Birth || "", "dob-column");
@@ -978,12 +1013,14 @@
                 "age-column"
             );
             createCell(row, record.familyName || "", "family-column");
-            createCell(row, record.moduleStatus || "—", "module-status-column");
         } else {
             createCell(row, record.Name, "name-column");
-            createCell(row, record.moduleStatus || "—", "module-status-column");
         }
 
+        var status = statusSource(state.activeTab).statuses.find(function (option) {
+            return option.values.indexOf(record.moduleStatus) !== -1;
+        });
+        createCell(row, status ? status.label : record.moduleStatus || "—", "module-status-column");
         appendRegistrationCell(row, record.alreadyRegistered);
         appendActionCell(row, record);
         elements.tableBody.appendChild(row);
@@ -1036,7 +1073,7 @@
                 "DOB",
                 "Age",
                 "Family",
-                "Status",
+                "Family Status",
                 "Registration",
                 "Action"
             ]);
@@ -1142,7 +1179,7 @@
             state.saving || state.removing || !state.eventId;
         elements.statusFilter.disabled =
             state.saving || state.removing || state.loading || !state.eventId ||
-            (state.activeTab === "families" && state.familyStatusesLoading);
+            state.statusRequests.has(statusSource(state.activeTab));
         elements.previousButton.disabled = busy || state.page <= 1;
         elements.nextButton.disabled = busy || !state.moreRecords;
         elements.saveButton.disabled =
