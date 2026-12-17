@@ -15,14 +15,17 @@
             fields: "id, Name, Email, Primary_Phone, Family_Status",
             statusField: "Family_Status",
             statusLabel: "Family Status",
+            // Fallback for profiles that cannot read field metadata.
             statuses: [
-                { label: "New", values: ["New"] },
-                { label: "Accepted", values: ["Accepted"] },
+                { label: "Request", values: ["Request"] },
+                { label: "New Submission", values: ["New Submission"] },
+                { label: "Temporarily", values: ["Temporarily"] },
+                { label: "Out of Area", values: ["Out of Area"] },
                 { label: "Provisional", values: ["Provisional Acceptance", "Provisional"] },
+                { label: "Accepted - Active", values: ["Accepted", "Accepted - Active"] },
                 { label: "Inactive", values: ["Inactive"] },
                 { label: "Rejected", values: ["Rejected"] },
-                { label: "Form Re-Submitted", values: ["Form Submitted", "Form Re-Submitted"] },
-                { label: "New Submission", values: ["New Submission"] }
+                { label: "Form Re-Submitted", values: ["Form Submitted", "Form Re-Submitted"] }
             ]
         },
         patients: {
@@ -74,6 +77,7 @@
         removing: false,
         removingRegistrationId: "",
         started: false,
+        familyStatusesLoading: false,
         requestNumber: 0,
         selected: new Map(),
         views: new Map(),
@@ -248,8 +252,53 @@
         state.statusFilters.volunteers = "";
         elements.searchInput.value = "";
         populateStatusFilter();
+        refreshFamilyStatuses(eventId);
         clearNotice();
         loadPage();
+    }
+
+    async function refreshFamilyStatuses(eventId) {
+        var config = MODULES.families;
+        state.familyStatusesLoading = true;
+        try {
+            var response = await withTimeout(
+                ZOHO.CRM.META.getFields({ Entity: config.entity }), 5000,
+                "Family status lookup timed out."
+            );
+            if (state.eventId !== eventId) {
+                return;
+            }
+            var body = response.data || response;
+            var fields = Array.isArray(body) ? body : body.fields;
+            var field = fields.find(function (item) { return item.api_name === config.statusField; });
+            var options = field.pick_list_values.filter(function (item) {
+                return (!item.type || item.type === "used") && item.actual_value &&
+                    item.actual_value !== "-None-" && item.display_value !== "-None-";
+            }).sort(function (a, b) {
+                return a.sequence_number - b.sequence_number;
+            }).map(function (item) {
+                // CRM can return either the original value or its renamed display label.
+                var value = item.actual_value;
+                var label = item.display_value || value;
+                return { label: label, values: value === label ? [value] : [value, label] };
+            });
+            if (options.length) {
+                config.statuses = options;
+            }
+        } catch (error) {
+            // Keep the last known options available when metadata is unavailable.
+        } finally {
+            if (state.eventId === eventId) {
+                state.familyStatusesLoading = false;
+                if (state.activeTab === "families") {
+                    populateStatusFilter();
+                    updateControls();
+                    if (!state.loading && state.records.length) {
+                        renderTable();
+                    }
+                }
+            }
+        }
     }
 
     function withTimeout(promise, milliseconds, message) {
@@ -438,8 +487,10 @@
         if (!state.views.has(key)) {
             var config = MODULES[tabName];
             var from = null;
-            // Names with quotes or query wildcards use the literal substring filter below.
-            if (typeof ZOHO.CRM.API.coql === "function" && /^[\p{L}\p{M}\p{N} .-]*$/u.test(search)) {
+            // Use the literal filter below for names or picklist values with query syntax.
+            var safeLiteral = /^[\p{L}\p{M}\p{N} .-]*$/u;
+            if (typeof ZOHO.CRM.API.coql === "function" && safeLiteral.test(search) &&
+                (!status || status.values.every(function (value) { return safeLiteral.test(value); }))) {
                 var conditions = [];
                 if (search) {
                     conditions.push("(Name like '%" + search + "%')");
@@ -914,7 +965,10 @@
             createCell(row, record.Name, "name-column");
             createCell(row, record.Email || "", "email-column");
             createCell(row, record.Primary_Phone || "", "phone-column");
-            createCell(row, record.moduleStatus || "—", "module-status-column");
+            var familyStatus = MODULES.families.statuses.find(function (option) {
+                return option.values.indexOf(record.moduleStatus) !== -1;
+            });
+            createCell(row, familyStatus ? familyStatus.label : record.moduleStatus || "—", "module-status-column");
         } else if (state.activeTab === "patients") {
             createCell(row, record.Name, "name-column");
             createCell(row, record.Date_of_Birth || "", "dob-column");
@@ -1087,7 +1141,8 @@
         elements.searchInput.disabled =
             state.saving || state.removing || !state.eventId;
         elements.statusFilter.disabled =
-            state.saving || state.removing || state.loading || !state.eventId;
+            state.saving || state.removing || state.loading || !state.eventId ||
+            (state.activeTab === "families" && state.familyStatusesLoading);
         elements.previousButton.disabled = busy || state.page <= 1;
         elements.nextButton.disabled = busy || !state.moreRecords;
         elements.saveButton.disabled =
