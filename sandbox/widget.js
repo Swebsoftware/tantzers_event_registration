@@ -1106,7 +1106,8 @@
         var source = selectedItem.record;
         var registration = {
             Name: source.Name + " - " + state.eventName,
-            Event: { id: state.eventId }
+            Event: { id: state.eventId },
+            Registration_Status: "Registered"
         };
 
         if (selectedItem.kind === "families") {
